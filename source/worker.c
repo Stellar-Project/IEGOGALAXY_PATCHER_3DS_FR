@@ -90,6 +90,51 @@ static bool _verify_sha256(const char *path, const char *expected_hex)
     return (strcasecmp(hex, expected_hex) == 0);
 }
 
+/* ── Mise à jour du patcher : copie du binaire déjà vérifié ───────────────── */
+
+static bool _install_self_update(const char *src, const char *dst)
+{
+    FILE *in = fopen(src, "rb");
+    if (!in) return false;
+
+    char tmp[320];
+    snprintf(tmp, sizeof(tmp), "%s.new", dst);
+
+    FILE *out = fopen(tmp, "wb");
+    if (!out) {
+        fclose(in);
+        return false;
+    }
+
+    char   buf[8192];
+    size_t n;
+    bool   ok = true;
+
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = false;
+            break;
+        }
+    }
+    if (ferror(in)) ok = false;
+
+    fclose(in);
+    if (fclose(out) != 0) ok = false;
+
+    if (!ok) {
+        remove(tmp);
+        return false;
+    }
+
+    /* L'ancien binaire n'est remplacé qu'une fois la copie complète et vérifiée. */
+    remove(dst);
+    if (rename(tmp, dst) != 0) {
+        remove(tmp);
+        return false;
+    }
+    return true;
+}
+
 /* ── Fonctions worker ─────────────────────────────────────────────────────── */
 
 static void _worker_fetch_versions(WorkerShared *s)
@@ -148,6 +193,16 @@ static void _worker_install(WorkerShared *s, const WorkerParams *p)
     }
 
     /* 2. Vérification SHA256 */
+    if (p->self_update && p->expected_sha256[0] == '\0') {
+        /* Une mise à jour remplace le binaire en cours d'exécution : sans
+           empreinte attendue, il n'y a aucun moyen de savoir si le fichier
+           téléchargé est authentique. On refuse. */
+        _set_status(s, "Mise a jour sans empreinte : refusee");
+        _set_state(s, WORKER_ERROR);
+        patcher_cleanup(p->temp_zip);
+        return;
+    }
+
     if (p->expected_sha256[0] != '\0') {
         _set_status(s, "Vérification de l'intégrité...");
         if (!_verify_sha256(p->temp_zip, p->expected_sha256)) {
@@ -160,11 +215,16 @@ static void _worker_install(WorkerShared *s, const WorkerParams *p)
 
     /* 3. Installation (extraction + déplacement) */
     _set_state(s, WORKER_INSTALLING);
-    _set_status(s, "Installation...");
+    _set_status(s, p->self_update ? "Installation de la mise a jour..."
+                                 : "Installation...");
 
-    ok = patcher_install(p->url, p->temp_zip, p->dest, p->version,
-                         p->selection,
-                         _status_cb, _patcher_progress_cb, &ctx);
+    if (p->self_update) {
+        ok = _install_self_update(p->temp_zip, p->dest);
+    } else {
+        ok = patcher_install(p->url, p->temp_zip, p->dest, p->version,
+                             p->selection,
+                             _status_cb, _patcher_progress_cb, &ctx);
+    }
 
     if (_is_cancelled(s)) {
         _set_state(s, WORKER_CANCELLED);

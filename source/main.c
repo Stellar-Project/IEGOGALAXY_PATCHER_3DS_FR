@@ -28,6 +28,8 @@
 #define TEMP_ZIP_PATH        "sdmc:/iego_patch_temp.zip"
 #define LOG_PATH             "sdmc:/3ds/iego_patcher/debug.log"
 #define LUMA_TITLES_PATH     "sdmc:/luma/titles/"
+#define PATCHER_SELF_PATH    "sdmc:/3ds/iego_patcher/iego_patcher.3dsx"
+#define TEMP_UPDATE_PATH     "sdmc:/3ds/iego_patcher/iego_patcher.tmp"
 
 #define MIN_FREE_BYTES       (1200ULL * 1024 * 1024)
 #define VERSION_LIST_VISIBLE 4
@@ -158,6 +160,10 @@ typedef struct {
     bool   update_alert;
     char   latest_ver[32];
     bool   has_backup[2];
+    /* Mise à jour du patcher lui-même. */
+    bool   self_update;
+    char   patcher_url[512];
+    char   patcher_sha256[65];
 } AppState;
 
 static WorkerShared s_worker;
@@ -218,6 +224,17 @@ static void _draw_top_version(void)
 
 static void _draw_top_confirm(void)
 {
+    if (s_state.self_update) {
+        printf(" Mise a jour du patcher :\n\n");
+        printf("  - Vers : v%s\n", s_state.latest_ver);
+        printf("  - Fichier: %s\n", PATCHER_SELF_PATH);
+        printf("  - Empreinte SHA-256 attendue :\n    %.64s\n",
+               s_state.patcher_sha256[0] ? s_state.patcher_sha256 : "(absente)");
+        printf("\n  Le binaire est verifie avant tout remplacement.\n");
+        printf("  Une empreinte absente entraine l'annulation.\n");
+        return;
+    }
+
     printf(" Resume de l'installation :\n\n");
     printf("  - Jeu  : %s\n", _game_name(s_state.selection));
 
@@ -325,6 +342,9 @@ static void _draw_bottom_menu(void)
     printf(" [HAUT/BAS] Naviguer\n");
     printf(" [A]        Valider le jeu\n");
 
+    if (s_state.update_alert) {
+        printf(" [Y]        Mettre a jour le patcher (v%s)\n", s_state.latest_ver);
+    }
     if (s_state.has_backup[s_state.selection]) {
         printf(" [X]        Restaurer la sauvegarde romfs\n");
     }
@@ -429,6 +449,18 @@ static void _build_worker_params(WorkerParams *params)
     _safe_copy(params->dest,     sizeof(params->dest),     LUMA_TITLES_PATH);
     params->selection = s_state.selection;
 
+    /* Mise à jour du patcher : binaire unique, empreinte obligatoire. */
+    if (s_state.self_update) {
+        _safe_copy(params->temp_zip, sizeof(params->temp_zip), TEMP_UPDATE_PATH);
+        _safe_copy(params->dest,     sizeof(params->dest),     PATCHER_SELF_PATH);
+        _safe_copy(params->url,      sizeof(params->url),      s_state.patcher_url);
+        _safe_copy(params->version,  sizeof(params->version),  s_state.latest_ver);
+        _safe_copy(params->expected_sha256, sizeof(params->expected_sha256),
+                   s_state.patcher_sha256);
+        params->self_update = true;
+        return;
+    }
+
     LightLock_Lock(&s_worker.lock);
     int count = s_worker.versions.count;
 
@@ -467,6 +499,10 @@ static void _handle_loading_transition(WorkerState wstate)
     s_state.update_alert = s_worker.versions.update_available;
     _safe_copy(s_state.latest_ver, sizeof(s_state.latest_ver),
                s_worker.versions.patcher_latest);
+    _safe_copy(s_state.patcher_url, sizeof(s_state.patcher_url),
+               s_worker.versions.patcher_download);
+    _safe_copy(s_state.patcher_sha256, sizeof(s_state.patcher_sha256),
+               s_worker.versions.patcher_sha256);
     LightLock_Unlock(&s_worker.lock);
 
     worker_join(&s_worker);
@@ -496,12 +532,16 @@ static bool _input_menu(u32 keys)
     if (keys & (KEY_UP | KEY_DOWN)) {
         s_state.selection = !s_state.selection;
     } else if (keys & KEY_A) {
+        s_state.self_update = false;
         s_state.version_sel = 0;
         s_state.screen = SCREEN_VERSION;
     } else if (keys & KEY_X) {
         if (s_state.has_backup[s_state.selection]) {
             s_state.screen = SCREEN_RESTORE_CONFIRM;
         }
+    } else if ((keys & KEY_Y) && s_state.update_alert) {
+        s_state.self_update = true;
+        s_state.screen = SCREEN_CONFIRM;
     } else if (keys & KEY_START) {
         return true;
     }

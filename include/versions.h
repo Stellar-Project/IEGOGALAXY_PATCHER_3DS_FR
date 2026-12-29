@@ -27,6 +27,7 @@ typedef struct {
     int          count;
     char         patcher_latest[32];
     char         patcher_download[512];
+    char         patcher_sha256[65];
     bool         update_available;
 } VersionList;
 

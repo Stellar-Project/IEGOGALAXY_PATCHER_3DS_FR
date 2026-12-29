@@ -136,6 +136,11 @@ bool versions_fetch(VersionList *out)
         snprintf(out->patcher_download, sizeof(out->patcher_download),
                  "%s", json_string_value(j));
 
+    j = json_object_get(root, "patcher_sha256");
+    if (json_is_string(j))
+        snprintf(out->patcher_sha256, sizeof(out->patcher_sha256),
+                 "%s", json_string_value(j));
+
     if (out->patcher_latest[0] != '\0')
         out->update_available =
             (versions_compare(out->patcher_latest, APP_TAG) > 0);

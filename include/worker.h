@@ -42,6 +42,8 @@ typedef struct {
     char expected_sha256[65];
     u64  expected_size;
     int  selection;
+    /** Mise à jour du patcher lui-même : copie du binaire au lieu d'une archive. */
+    bool self_update;
 } WorkerParams;
 
 /* ── API publique ─────────────────────────────────────────────────────────── */
