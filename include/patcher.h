@@ -21,6 +21,8 @@ bool patcher_extract_zip(const char *zip_path,
 
 bool patcher_cleanup(const char *zip_path);
 
+bool patcher_delete_dir(const char *path);
+
 bool patcher_install(const char *url,
                      const char *temp_zip,
                      const char *dest_dir,

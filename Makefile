@@ -16,25 +16,18 @@ APP_AUTHOR      := IEGO Galaxy Community
 
 TARGET      := iego_patcher
 BUILD       := build
-SOURCES     := source source/gui lib/minizip
+SOURCES     := source source/crypto lib/minizip
 DATA        := data
-INCLUDES    := include lib/minizip
+INCLUDES    := include include/crypto lib/minizip
 GRAPHICS    := gfx
 GFXBUILD    := $(BUILD)
 ICON        := icon.png
 
 #---------------------------------------------------------------------------------
 # Versioning Git automatique
-# - Tag exact        : "1.0.0"
-# - Après des commits: "1.0.0-3-gabcdef"
-# - Repo sale        : "1.0.0-dirty"
-# - Pas de tag       : "dev-gabcdef"
-# - Pas de git       : "dev"
 #---------------------------------------------------------------------------------
 GIT_VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
-# Extrait juste le tag le plus proche (ex: "1.0.0" depuis "1.0.0-3-gabcdef")
 GIT_TAG     := $(shell git describe --tags --abbrev=0 2>/dev/null || echo "0.0.0")
-# Numéro de version pour le SMDH (doit être X.Y.Z)
 APP_VERSION := $(GIT_TAG)
 
 #---------------------------------------------------------------------------------
@@ -44,7 +37,11 @@ CFLAGS  :=  -g -Wall -O2 -mword-relocations \
             -ffunction-sections \
             $(ARCH)
 
-CFLAGS  +=  $(INCLUDE) -D__3DS__ -DMINIZIP_FOPEN_NO_64 \
+ifeq ($(EMU),1)
+  EMUFLAG := -DIEGO_EMU
+endif
+
+CFLAGS  +=  $(INCLUDE) -D__3DS__ -DMINIZIP_FOPEN_NO_64 $(EMUFLAG) \
             -DAPP_VERSION=\"$(GIT_VERSION)\" \
             -DAPP_TAG=\"$(GIT_TAG)\"
 
@@ -53,7 +50,7 @@ CXXFLAGS    := $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 ASFLAGS :=  -g $(ARCH)
 LDFLAGS =   -specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS    := -lcitro2d -lcitro3d -ljansson -lz -lctru -lm
+LIBS    := -ljansson -lz -lctru -lm
 
 #---------------------------------------------------------------------------------
 LIBDIRS := $(CTRULIB) $(PORTLIBS)
@@ -173,11 +170,11 @@ $(OUTPUT).elf   :   $(OFILES)
 
 %.t3x.o %_t3x.h :  %.t3x
 	$(SILENTMSG) $(notdir $<)
-	$(bin2o)
+	@$(bin2o)
 
 %.shbin.o %_shbin.h : %.shbin
 	$(SILENTMSG) $(notdir $<)
-	$(bin2o)
+	@$(bin2o)
 
 -include $(DEPSDIR)/*.d
 

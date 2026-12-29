@@ -91,20 +91,15 @@ pacman -S 3ds-dev
 ### Cloner et compiler
 
 ```bash
-git clone https://github.com/Stellar-Project/IEGOGALAXY_PATCHER_FR.git
-cd IEGOGALAXY_PATCHER_FR
-
-# Télécharger minizip (requis, non versionné)
-curl -o lib/minizip/unzip.c  https://raw.githubusercontent.com/madler/zlib/master/contrib/minizip/unzip.c
-curl -o lib/minizip/unzip.h  https://raw.githubusercontent.com/madler/zlib/master/contrib/minizip/unzip.h
-curl -o lib/minizip/ioapi.h  https://raw.githubusercontent.com/madler/zlib/master/contrib/minizip/ioapi.h
-curl -o lib/minizip/ints.h   https://raw.githubusercontent.com/madler/zlib/master/contrib/minizip/ints.h
-curl -o lib/minizip/crypt.h  https://raw.githubusercontent.com/madler/zlib/master/contrib/minizip/crypt.h
+git clone https://github.com/Stellar-Project/IEGOGALAXY_PATCHER_3DS_FR.git
+cd IEGOGALAXY_PATCHER_3DS_FR
 
 make
 ```
 
-Le fichier `iego_patcher.3dsx` est généré à la racine du projet.
+Le fichier `iego_patcher.3dsx` est généré à la racine du projet. Les sources de
+`minizip` nécessaires à l'extraction des archives sont versionnées dans
+`lib/minizip/` : rien d'autre à télécharger.
 
 ### Versioning
 
@@ -182,7 +177,7 @@ iego_patcher/
 | SDK homebrew 3DS | [devkitPro](https://devkitpro.org) / [libctru](https://github.com/devkitPro/libctru) |
 | Rendu 2D | [citro2d](https://github.com/devkitPro/citro2d) |
 | Extraction ZIP | [minizip / madler](https://github.com/madler/zlib) |
-| Inspiration réseau | [3hs / hShop](https://github.com/Hettomei/3hs) |
+| Inspiration réseau | [3hs / hShop](https://hshop.erista.me/) |
 
 ---
 

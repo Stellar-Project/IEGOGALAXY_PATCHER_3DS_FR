@@ -1,22 +1,19 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdarg.h>
-#include <math.h>
+#include <stdbool.h>
 #include <sys/stat.h>
 #include <time.h>
 
 #include <3ds.h>
-#include <citro2d.h>
 
 #include "network.h"
 #include "patcher.h"
 #include "versions.h"
 #include "worker.h"
-#include "gui/theme.h"
-#include "gui/stars.h"
-#include "gui/draw.h"
+#include "config.h"
 
-/* ── Config ───────────────────────────────────────────────────────────────── */
+/* ── Configuration ────────────────────────────────────────────────────────── */
 
 #ifndef APP_VERSION
 #define APP_VERSION "dev"
@@ -24,20 +21,22 @@
 #ifndef APP_TAG
 #define APP_TAG "0.0.0"
 #endif
-#define VERSION        APP_VERSION
-#define TITLE_ID_BIGBANG   "000400000010BA00"
-#define TITLE_ID_SUPERNOVA "000400000010BB00"
-#define TEMP_ZIP_PATH  "sdmc:/iego_patch_temp.zip"
-#define LOG_PATH       "sdmc:/3ds/iego_patcher/debug.log"
 
-/* ── Écrans ───────────────────────────────────────────────────────────────── */
+#define VERSION              APP_VERSION
+#define TITLE_ID_BIGBANG     "000400000010BA00"
+#define TITLE_ID_SUPERNOVA   "000400000010BB00"
+#define TEMP_ZIP_PATH        "sdmc:/iego_patch_temp.zip"
+#define LOG_PATH             "sdmc:/3ds/iego_patcher/debug.log"
+#define LUMA_TITLES_PATH     "sdmc:/luma/titles/"
 
-static C3D_RenderTarget *s_top;
-static C3D_RenderTarget *s_bot;
+#define MIN_FREE_BYTES       (1200ULL * 1024 * 1024)
+#define VERSION_LIST_VISIBLE 4
+#define PROGRESS_BAR_WIDTH   30
 
-/* ── Log ──────────────────────────────────────────────────────────────────── */
+/* ── Consoles / log ───────────────────────────────────────────────────────── */
 
-static PrintConsole s_console_bot;
+static PrintConsole s_top_console;
+static PrintConsole s_bot_console;
 static FILE        *s_logfile = NULL;
 
 static void log_open(void)
@@ -54,598 +53,648 @@ static void log_close(void)
 
 static void dbg(const char *fmt, ...)
 {
-    va_list args;
     time_t now = time(NULL);
     struct tm *t = localtime(&now);
     char timebuf[32];
-    if (t) {
-        strftime(timebuf, sizeof(timebuf), "[%H:%M:%S] ", t);
-    } else {
-        snprintf(timebuf, sizeof(timebuf), "[--:--:--] ");
-    }
 
-    consoleSelect(&s_console_bot);
-    printf("%s", timebuf);
-    va_start(args, fmt); vprintf(fmt, args); va_end(args);
+    if (t) strftime(timebuf, sizeof(timebuf), "[%H:%M:%S] ", t);
+    else   snprintf(timebuf, sizeof(timebuf), "[--:--:--] ");
 
     if (s_logfile) {
+        va_list args;
         fprintf(s_logfile, "%s", timebuf);
-        va_start(args, fmt); vfprintf(s_logfile, fmt, args); va_end(args);
+        va_start(args, fmt);
+        vfprintf(s_logfile, fmt, args);
+        va_end(args);
         fflush(s_logfile);
     }
 }
 
 /* ── Helpers ──────────────────────────────────────────────────────────────── */
 
+static const char *_title_id_for(int selection)
+{
+    return (selection == 1) ? TITLE_ID_SUPERNOVA : TITLE_ID_BIGBANG;
+}
+
 static bool _check_backup(int selection)
 {
-    const char *tid = (selection == 1) ? TITLE_ID_SUPERNOVA : TITLE_ID_BIGBANG;
     char bak[256];
-    snprintf(bak, sizeof(bak), "sdmc:/luma/titles/%s/romfs.bak", tid);
+    snprintf(bak, sizeof(bak), "%s%s/romfs.bak",
+             LUMA_TITLES_PATH, _title_id_for(selection));
     struct stat st;
     return (stat(bak, &st) == 0);
 }
 
 static bool _restore_backup(int selection)
 {
-    const char *tid = (selection == 1) ? TITLE_ID_SUPERNOVA : TITLE_ID_BIGBANG;
-    char romfs[256], bak[256];
-    snprintf(romfs, sizeof(romfs), "sdmc:/luma/titles/%s/romfs", tid);
-    snprintf(bak, sizeof(bak), "sdmc:/luma/titles/%s/romfs.bak", tid);
-    rename(romfs, "sdmc:/luma/titles/romfs_old_tmp");
-    return (rename(bak, romfs) == 0);
+    const char *tid = _title_id_for(selection);
+    char romfs[256], bak[256], old[256];
+
+    snprintf(romfs, sizeof(romfs), "%s%s/romfs",     LUMA_TITLES_PATH, tid);
+    snprintf(bak,   sizeof(bak),   "%s%s/romfs.bak", LUMA_TITLES_PATH, tid);
+    snprintf(old,   sizeof(old),   "%s%s/romfs.old", LUMA_TITLES_PATH, tid);
+
+    struct stat st;
+    if (stat(bak, &st) != 0) return false;   /* rien à restaurer */
+
+    bool had_romfs = (stat(romfs, &st) == 0);
+
+    if (had_romfs) {
+        patcher_delete_dir(old);
+        if (rename(romfs, old) != 0) {
+            dbg("Restauration: echec deplacement romfs -> old\n");
+            return false;
+        }
+    }
+
+    if (rename(bak, romfs) != 0) {
+        dbg("Restauration: echec bak -> romfs, rollback\n");
+        if (had_romfs) rename(old, romfs);
+        return false;
+    }
+
+    patcher_delete_dir(old);
+    return true;
 }
 
 static bool _check_disk_space(void)
 {
     u64 free_bytes = 0;
-    FSUSER_GetFreeBytes(&free_bytes, ARCHIVE_SDMC);
-    return (free_bytes >= 1200ULL * 1024 * 1024);
+    Result ret = FSUSER_GetFreeBytes(&free_bytes, ARCHIVE_SDMC);
+    if (R_FAILED(ret) || free_bytes == 0) {
+        dbg("AVERTISSEMENT: lecture espace SD impossible (0x%08lX)\n",
+            (unsigned long)ret);
+        return true;
+    }
+    return (free_bytes >= MIN_FREE_BYTES);
 }
 
-/* ── Worker ───────────────────────────────────────────────────────────────── */
+static void _safe_copy(char *dst, size_t dst_size, const char *src)
+{
+    if (!dst || dst_size == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    snprintf(dst, dst_size, "%s", src);
+}
 
-static WorkerShared s_worker;
-
-/* ── État UI ──────────────────────────────────────────────────────────────── */
+/* ── État ─────────────────────────────────────────────────────────────────── */
 
 typedef enum {
     SCREEN_LOADING,
     SCREEN_MENU,
     SCREEN_VERSION,
     SCREEN_CONFIRM,
+    SCREEN_RESTORE_CONFIRM,
     SCREEN_PROGRESS,
     SCREEN_RESULT,
 } Screen;
 
 typedef struct {
     Screen screen;
-    int    selection;     /* 0=BigBang 1=Supernova */
-    int    version_sel;   /* index dans versions[] */
+    int    selection;
+    int    version_sel;
     bool   install_success;
     bool   cancelled;
     bool   update_alert;
     char   latest_ver[32];
+    bool   has_backup[2];
 } AppState;
 
-static AppState s_state;
+static WorkerShared s_worker;
+static AppState     s_state;
 
-/* Timer */
-static u64 s_last_tick = 0;
+/* ── UI ───────────────────────────────────────────────────────────────────── */
 
-/* Prototype forward */
-static void _draw_progress_screen(void);
+static const char *_game_name(int s)       { return (s == 0) ? "Big Bang"  : "Supernova"; }
+static const char *_game_name_upper(int s) { return (s == 0) ? "BIG BANG"  : "SUPERNOVA"; }
 
-static float get_dt(void)
+static void _print_progress_bar(double progress)
 {
-    u64 now = svcGetSystemTick();
-    float dt = (float)(now - s_last_tick) / (float)(CPU_TICKS_PER_MSEC * 1000);
-    s_last_tick = now;
-    if (dt > 0.1f) dt = 0.1f;
-    return dt;
-}
+    int filled = (progress > 0.0)
+        ? (int)((progress / 100.0) * PROGRESS_BAR_WIDTH) : 0;
+    if (filled > PROGRESS_BAR_WIDTH) filled = PROGRESS_BAR_WIDTH;
 
-/* ── Rendu ────────────────────────────────────────────────────────────────── */
-
-static void _draw_header_top(void)
-{
-    u32 band = C2D_Color32(0x00, 0x00, 0x00, 0x99);
-    C2D_DrawRectSolid(0, 0, 0, 400, 30, band);
-    draw_text_centered(6, 400, "IEGO GALAXY PATCHER FR", 0.52f, COL_WHITE);
-    char ver[32];
-    snprintf(ver, sizeof(ver), "v%s", VERSION);
-    draw_text(350, 8, ver, 0.38f, COL_GRAY);
-    C2D_DrawRectSolid(0, 30, 0, 400, 2, g_theme.accent);
-}
-
-static void _draw_loading_screen(void)
-{
-    _draw_header_top();
-    draw_text_centered(90,  400, "Chargement...", 0.60f, COL_WHITE);
-    draw_text_centered(115, 400, "Recuperation des versions disponibles",
-                       0.42f, COL_GRAY);
-    static float pulse = 0.0f;
-    pulse += 0.03f;
-    if (pulse > 1.0f) pulse = 0.0f;
-    float bar_w = 80.0f + 200.0f * pulse;
-    float bar_x = (400.0f - bar_w) * 0.5f;
-    C2D_DrawRectSolid(bar_x, 148, 0, bar_w, 4, g_theme.accent);
-}
-
-static void _draw_menu_screen(void)
-{
-    _draw_header_top();
-    draw_text_centered(50, 400, "Choisis ton jeu", 0.6f, COL_WHITE);
-    draw_separator(72, 400, g_theme.accent);
-
-    bool bb_sel = (s_state.selection == 0);
-    u32 bb_bg = bb_sel
-        ? C2D_Color32(0x1E, 0x6F, 0xD9, 0xCC)
-        : C2D_Color32(0x0A, 0x20, 0x40, 0xCC);
-    draw_button(30, 85, 340, 50, "Big Bang", bb_bg, COL_WHITE, bb_sel);
-    if (bb_sel)
-        draw_text(42, 121, "Tsurugi Kyousuke", 0.38f, BB_RED);
-
-    bool sn_sel = (s_state.selection == 1);
-    u32 sn_bg = sn_sel
-        ? C2D_Color32(0x6A, 0x1F, 0xD9, 0xCC)
-        : C2D_Color32(0x18, 0x0A, 0x30, 0xCC);
-    draw_button(30, 145, 340, 50, "Supernova", sn_bg, COL_WHITE, sn_sel);
-    if (sn_sel)
-        draw_text(42, 181, "Fubuki Shirou", 0.38f, SN_BLUE);
-
-    draw_separator(205, 400, g_theme.accent);
-    
-    char footer[128];
-    snprintf(footer, sizeof(footer), "[A] Sélectionner  [START] Quitter");
-    draw_text_centered(212, 400, footer, 0.42f, COL_GRAY);
-    
-    if (_check_backup(s_state.selection)) {
-        draw_text_centered(228, 400, "[X] Restaurer la sauvegarde", 0.42f, COL_SUCCESS);
+    printf(" Prog   : [");
+    for (int i = 0; i < PROGRESS_BAR_WIDTH; i++) {
+        if      (i < filled)  printf("=");
+        else if (i == filled) printf(">");
+        else                  printf(" ");
     }
+    printf("] %.1f%%\n\n", progress < 0 ? 0.0 : progress);
+}
 
-    if (s_state.update_alert) {
-        char up_msg[64];
-        snprintf(up_msg, sizeof(up_msg), "Mise a jour v%s disponible !", s_state.latest_ver);
-        draw_text(10, 10, up_msg, 0.40f, BB_RED);
+static void _print_speed(u32 speed_kbs)
+{
+    if (speed_kbs >= 1024)
+        printf(" Vitesse: %.2f Mo/s\n", (float)speed_kbs / 1024.0f);
+    else
+        printf(" Vitesse: %lu Ko/s\n", (unsigned long)speed_kbs);
+}
+
+/* ── Écran du haut ────────────────────────────────────────────────────────── */
+
+static void _draw_top_loading(void)
+{
+    printf(" Initialisation et verification des versions...\n");
+    printf(" Connexion a download.iegogalaxy.fr en cours.\n");
+}
+
+static void _draw_top_menu(void)
+{
+    printf(" Selectionnez votre cartouche ou jeu numerique.\n\n");
+    printf(" Jeu selectionne : %s\n", _game_name_upper(s_state.selection));
+
+    if (s_state.has_backup[s_state.selection]) {
+        printf(" Sauvegarde romfs.bak detectee pour ce jeu.\n");
+        printf(" Appuyez sur [X] pour la restaurer.\n");
     }
 }
 
-static void _draw_version_screen(void)
+static void _draw_top_version(void)
 {
-    _draw_header_top();
+    printf(" Selection de la version pour %s :\n",
+           _game_name(s_state.selection));
+}
 
-    const char *game = s_state.selection == 0 ? "Big Bang" : "Supernova";
-    char title[64];
-    snprintf(title, sizeof(title), "Versions  %s", game);
-    draw_text_centered(42, 400, title, 0.52f, COL_WHITE);
-    draw_separator(62, 400, g_theme.accent);
+static void _draw_top_confirm(void)
+{
+    printf(" Resume de l'installation :\n\n");
+    printf("  - Jeu  : %s\n", _game_name(s_state.selection));
 
     LightLock_Lock(&s_worker.lock);
-    bool has_error = (s_worker.state == WORKER_ERROR);
-    int  count     = s_worker.versions.count;
+    if (s_worker.versions.count > 0 &&
+        s_state.version_sel < s_worker.versions.count) {
+        PatchVersion *v = &s_worker.versions.versions[s_state.version_sel];
+        printf("  - Vers : v%s (%s)\n", v->version, v->date);
+        if (v->notes[0]) printf("  - Info : %.40s\n", v->notes);
+    }
     LightLock_Unlock(&s_worker.lock);
 
-    if (has_error || count == 0) {
-        draw_text_centered(100, 400, "Impossible de charger les versions.",
-                           0.48f, COL_ERROR);
-        draw_text_centered(120, 400, "Verifie ta connexion Wi-Fi.",
-                           0.42f, COL_GRAY);
-        draw_separator(190, 400, g_theme.accent);
-        draw_text_centered(198, 400, "[B] Retour", 0.42f, COL_GRAY);
+    printf("  - Cible: %s.../romfs/\n", LUMA_TITLES_PATH);
+}
+
+static void _draw_top_restore_confirm(void)
+{
+    printf(" Restauration de la sauvegarde\n\n");
+    printf(" Cette operation va :\n");
+    printf("  - Supprimer le patch actuel (%s)\n",
+           _game_name(s_state.selection));
+    printf("  - Restaurer romfs.bak en romfs\n\n");
+    printf(" Action irreversible !\n");
+}
+
+static void _draw_top_progress(void)
+{
+    LightLock_Lock(&s_worker.lock);
+    char   status[128];
+    double progress = s_worker.progress;
+    u32    speed    = s_worker.speed_kbs;
+    _safe_copy(status, sizeof(status), s_worker.status);
+    LightLock_Unlock(&s_worker.lock);
+
+    printf(" Statut : %s\n\n", status);
+    _print_progress_bar(progress);
+    _print_speed(speed);
+
+    printf("\n Ne fermez pas la console et ne retirez pas la SD.\n");
+}
+
+static void _draw_top_result(void)
+{
+    if (s_state.cancelled) {
+        printf(" [ANNULE] L'operation a ete interrompue.\n");
+        printf(" Les fichiers temporaires ont ete nettoyes.\n");
         return;
     }
 
-    int visible = count < 4 ? count : 4;
-    float item_h = 34.0f, start_y = 72.0f;
-
-    for (int i = 0; i < visible; i++) {
-        LightLock_Lock(&s_worker.lock);
-        PatchVersion v = s_worker.versions.versions[i];
-        LightLock_Unlock(&s_worker.lock);
-
-        bool sel = (i == s_state.version_sel);
-        u32 bg = sel ? C2D_Color32(0,0,0,0xBB) : C2D_Color32(0,0,0,0x55);
-        float y = start_y + i * (item_h + 4);
-        draw_panel(20, y, 360, item_h, bg);
-        if (sel) C2D_DrawRectSolid(20, y, 0, 4, item_h, g_theme.highlight);
-
-        if (v.coming_soon) {
-            C2D_DrawRectSolid(268, y+8, 0, 82, 18,
-                              C2D_Color32(0x88,0x44,0x00,0xFF));
-            draw_text(274, y+10, "BIENTOT", 0.36f, COL_WHITE);
-        } else if (i == 0) {
-            C2D_DrawRectSolid(290, y+8, 0, 60, 18,
-                              C2D_Color32(0x1E,0x6F,0xD9,0xFF));
-            draw_text(296, y+10, "LATEST", 0.36f, COL_WHITE);
-        }
-
-        char ver_str[64];
-        snprintf(ver_str, sizeof(ver_str), "v%s", v.version);
-        u32 col_ver = v.coming_soon ? COL_GRAY : (sel ? COL_WHITE : COL_GRAY);
-        draw_text(32, y+6,  ver_str, 0.50f, col_ver);
-        draw_text(32, y+20, v.date,  0.36f, COL_GRAY);
-        if (v.notes[0]) {
-            char notes[48];
-            snprintf(notes, sizeof(notes), "%.45s", v.notes);
-            draw_text(120, y+13, notes, 0.38f,
-                      sel ? g_theme.accent2 : COL_GRAY);
-        }
+    if (s_state.install_success) {
+        printf(" [SUCCES] Le patch a ete installe avec succes !\n\n");
+        printf(" Pensez a activer 'Enable game patching' dans Luma3DS\n");
+        printf(" (Maintenir SELECT au demarrage de la console).\n");
+        return;
     }
 
-    draw_separator(190, 400, g_theme.accent);
-    draw_text_centered(198, 400,
-                       "[A] Installer  [UP/DOWN] Naviguer  [B] Retour",
-                       0.38f, COL_GRAY);
+    LightLock_Lock(&s_worker.lock);
+    char err[128];
+    _safe_copy(err, sizeof(err), s_worker.status);
+    LightLock_Unlock(&s_worker.lock);
+
+    printf(" [ERREUR] L'installation a echoue :\n");
+    printf(" -> %s\n\n", err);
+    printf(" Consultez le fichier : %s\n", LOG_PATH);
 }
 
-static void _draw_confirm_screen(void)
+static void _draw_top_screen(void)
 {
-    _draw_header_top();
+    consoleSelect(&s_top_console);
+    printf("\x1b[1;1H");
+    printf("==================================================\n");
+    printf("        IEGO GALAXY FR - PATCHER (v%s)           \n", VERSION);
+    printf("==================================================\n\n");
 
-    const char *name = s_state.selection == 0 ? "Big Bang" : "Supernova";
-    draw_text_centered(42, 400, "Confirmer l'installation", 0.56f, COL_WHITE);
-    draw_separator(62, 400, g_theme.accent);
+    if (s_state.update_alert) {
+        printf(" [!] Mise a jour du patcher dispo : v%s !\n\n",
+               s_state.latest_ver);
+    }
 
-    draw_panel(20, 72, 360, 112, C2D_Color32(0,0,0,0x88));
-    C2D_DrawRectSolid(20, 72, 0, 4, 112, g_theme.highlight);
+    switch (s_state.screen) {
+    case SCREEN_LOADING:          _draw_top_loading();          break;
+    case SCREEN_MENU:             _draw_top_menu();             break;
+    case SCREEN_VERSION:          _draw_top_version();          break;
+    case SCREEN_CONFIRM:          _draw_top_confirm();          break;
+    case SCREEN_RESTORE_CONFIRM:  _draw_top_restore_confirm();  break;
+    case SCREEN_PROGRESS:         _draw_top_progress();         break;
+    case SCREEN_RESULT:           _draw_top_result();           break;
+    }
+}
 
-    char line[128];
-    snprintf(line, sizeof(line), "Jeu     : %s", name);
-    draw_text(32, 80, line, 0.50f, COL_WHITE);
+/* ── Écran du bas ─────────────────────────────────────────────────────────── */
+
+static void _draw_bottom_loading(void)
+{
+    printf(" Veuillez patienter...\n");
+}
+
+static void _draw_bottom_menu(void)
+{
+    printf(" %s [1] Inazuma Eleven GO Galaxy Big Bang\n",
+           s_state.selection == 0 ? "->" : "  ");
+    printf(" %s [2] Inazuma Eleven GO Galaxy Supernova\n\n",
+           s_state.selection == 1 ? "->" : "  ");
+
+    printf(" [HAUT/BAS] Naviguer\n");
+    printf(" [A]        Valider le jeu\n");
+
+    if (s_state.has_backup[s_state.selection]) {
+        printf(" [X]        Restaurer la sauvegarde romfs\n");
+    }
+    printf(" [START]    Quitter\n");
+}
+
+static void _draw_bottom_version(void)
+{
+    LightLock_Lock(&s_worker.lock);
+    int  count = s_worker.versions.count;
+    bool ok    = s_worker.versions_ok;
+
+    if (!ok || count == 0) {
+        LightLock_Unlock(&s_worker.lock);
+        printf(" Erreur de recuperation des versions.\n\n");
+        printf(" [B] Retour\n");
+        return;
+    }
+
+    int visible = (count < VERSION_LIST_VISIBLE) ? count : VERSION_LIST_VISIBLE;
+
+    int first = s_state.version_sel - (visible / 2);
+    if (first < 0) first = 0;
+    if (first > count - visible) first = count - visible;
+
+    for (int i = 0; i < visible; i++) {
+        int idx = first + i;
+        PatchVersion *v = &s_worker.versions.versions[idx];
+        bool sel = (idx == s_state.version_sel);
+
+        printf(" %s v%-10s %s%s\n",
+               sel ? "->" : "  ",
+               v->version,
+               v->coming_soon ? "[BIENTOT] " : "",
+               idx == 0 ? "(Derniere)" : "");
+    }
+    LightLock_Unlock(&s_worker.lock);
+
+    if (count > visible) {
+        printf("\n %s %s\n",
+               first > 0 ? "  ^ Plus de versions" : "",
+               (first + visible) < count ? "  v Plus de versions" : "");
+    }
+
+    printf("\n [HAUT/BAS] Naviguer\n");
+    printf(" [A]        Continuer\n");
+    printf(" [B]        Retour\n");
+}
+
+static void _draw_bottom_confirm(void)
+{
+    printf(" Lancer le telechargement et le patch ?\n\n");
+    printf(" [A] Confirmer et installer\n");
+    printf(" [B] Retour\n");
+}
+
+static void _draw_bottom_restore_confirm(void)
+{
+    printf(" ATTENTION : operation destructive\n\n");
+    printf(" [A] Confirmer la restauration\n");
+    printf(" [B] Annuler\n");
+}
+
+static void _draw_bottom_progress(void)
+{
+    printf(" Telechargement et installation...\n\n");
+    printf(" [B] Annuler\n");
+}
+
+static void _draw_bottom_result(void)
+{
+    printf(" [A]     Retour au menu principal\n");
+    printf(" [START] Quitter le patcher\n");
+}
+
+static void _draw_bottom_screen(void)
+{
+    consoleSelect(&s_bot_console);
+    printf("\x1b[1;1H");
+    printf("----------------------------------------\n");
+    printf("             COMMANDES                  \n");
+    printf("----------------------------------------\n\n");
+
+    switch (s_state.screen) {
+    case SCREEN_LOADING:          _draw_bottom_loading();          break;
+    case SCREEN_MENU:             _draw_bottom_menu();             break;
+    case SCREEN_VERSION:          _draw_bottom_version();          break;
+    case SCREEN_CONFIRM:          _draw_bottom_confirm();          break;
+    case SCREEN_RESTORE_CONFIRM:  _draw_bottom_restore_confirm();  break;
+    case SCREEN_PROGRESS:         _draw_bottom_progress();         break;
+    case SCREEN_RESULT:           _draw_bottom_result();           break;
+    }
+}
+
+/* ── Construction des paramètres worker ───────────────────────────────────── */
+
+static void _build_worker_params(WorkerParams *params)
+{
+    memset(params, 0, sizeof(*params));
+
+    _safe_copy(params->temp_zip, sizeof(params->temp_zip), TEMP_ZIP_PATH);
+    _safe_copy(params->dest,     sizeof(params->dest),     LUMA_TITLES_PATH);
+    params->selection = s_state.selection;
 
     LightLock_Lock(&s_worker.lock);
     int count = s_worker.versions.count;
-    char ver_str[64] = "latest";
-    char notes_str[128] = "";
+
     if (count > 0 && s_state.version_sel < count) {
         PatchVersion *v = &s_worker.versions.versions[s_state.version_sel];
-        snprintf(ver_str,   sizeof(ver_str),   "v%s  (%s)", v->version, v->date);
-        snprintf(notes_str, sizeof(notes_str), "%s", v->notes);
+        const char *url = (s_state.selection == 0)
+            ? v->bigbang_url : v->supernova_url;
+        const char *sha = (s_state.selection == 0)
+            ? v->bigbang_sha256 : v->supernova_sha256;
+        u64 size = (s_state.selection == 0)
+            ? v->bigbang_size : v->supernova_size;
+
+        _safe_copy(params->url,             sizeof(params->url),             url);
+        _safe_copy(params->version,         sizeof(params->version),         v->version);
+        _safe_copy(params->expected_sha256, sizeof(params->expected_sha256), sha);
+        params->expected_size = size;
+    } else {
+        const char *fallback = (s_state.selection == 0)
+            ? "https://download.iegogalaxy.fr/latest/patch/patch_bigbang_fr.zip"
+            : "https://download.iegogalaxy.fr/latest/patch/patch_supernova_fr.zip";
+        _safe_copy(params->url,     sizeof(params->url),     fallback);
+        _safe_copy(params->version, sizeof(params->version), "latest");
+        params->expected_sha256[0] = '\0';
+        params->expected_size      = 0;
     }
     LightLock_Unlock(&s_worker.lock);
-
-    char ver_line[128];
-    snprintf(ver_line, sizeof(ver_line), "Version : %s", ver_str);
-    draw_text(32, 100, ver_line, 0.44f, g_theme.accent2);
-    if (notes_str[0])
-        draw_text(32, 118, notes_str, 0.38f, COL_GRAY);
-
-    draw_text(32, 138, "Dest: sdmc:/luma/titles/ID/romfs/", 0.38f, COL_GRAY);
-    draw_text(32, 154, "(chemin inclus dans le ZIP)", 0.36f, COL_GRAY);
-
-    draw_separator(190, 400, g_theme.accent);
-    draw_text_centered(198, 400, "[A] Installer   [B] Retour", 0.44f, COL_GRAY);
 }
 
-void _draw_progress_screen(void)
+/* ── Transitions worker → UI ──────────────────────────────────────────────── */
+
+static void _handle_loading_transition(WorkerState wstate)
 {
-    _draw_header_top();
+    if (wstate != WORKER_DONE && wstate != WORKER_ERROR) return;
 
     LightLock_Lock(&s_worker.lock);
-    char   status[128];
-    double progress  = s_worker.progress;
-    u32    speed_kbs = s_worker.speed_kbs;
-    int    retries   = s_worker.retries;
-    snprintf(status, sizeof(status), "%s", s_worker.status);
+    s_state.update_alert = s_worker.versions.update_available;
+    _safe_copy(s_state.latest_ver, sizeof(s_state.latest_ver),
+               s_worker.versions.patcher_latest);
     LightLock_Unlock(&s_worker.lock);
 
-    draw_text_centered(40, 400, status, 0.50f, COL_WHITE);
-
-    char pct_str[32];
-    if (progress < 0) snprintf(pct_str, sizeof(pct_str), "...");
-    else              snprintf(pct_str, sizeof(pct_str), "%.1f%%", progress);
-    draw_text_centered(60, 400, pct_str, 0.65f, g_theme.accent2);
-
-    float pct = (float)(progress < 0 ? 0 : progress);
-    draw_progress_bar(20, 100, 360, 18, pct,
-                      C2D_Color32(0,0,0,0xAA),
-                      g_theme.accent,
-                      g_theme.accent2);
-    if (pct > 0) {
-        C2D_DrawRectSolid(20, 100, 0, 360.0f*(pct/100.0f), 6,
-                          C2D_Color32(0xFF,0xFF,0xFF,0x30));
-    }
-
-    char speed_str[32];
-    if (speed_kbs >= 1024)
-        snprintf(speed_str, sizeof(speed_str), "%.1f Mo/s",
-                 (float)speed_kbs/1024.0f);
-    else if (speed_kbs > 0)
-        snprintf(speed_str, sizeof(speed_str), "%lu Ko/s",
-                 (unsigned long)speed_kbs);
-    else
-        snprintf(speed_str, sizeof(speed_str), "calcul...");
-
-    draw_text(20, 128, "Debit :", 0.44f, COL_GRAY);
-    draw_text(80, 128, speed_str, 0.44f, g_theme.accent2);
-
-    if (retries > 0) {
-        char ret_str[32];
-        snprintf(ret_str, sizeof(ret_str), "Reconnexions : %d", retries);
-        draw_text(20, 148, ret_str, 0.40f, COL_GRAY);
-    }
-    draw_separator(188, 400, g_theme.accent);
-    draw_text_centered(196, 400, "[B] Annuler", 0.44f,
-                       C2D_Color32(0xFF,0x88,0x88,0xFF));
+    worker_join(&s_worker);
+    s_state.screen = SCREEN_MENU;
 }
 
-static void _draw_result_screen(void)
+static void _handle_progress_transition(WorkerState wstate)
 {
-    _draw_header_top();
+    if (wstate != WORKER_DONE &&
+        wstate != WORKER_ERROR &&
+        wstate != WORKER_CANCELLED) return;
 
-    if (s_state.cancelled) {
-        draw_text_centered(70,  400, "Telechargement annule", 0.60f, COL_GRAY);
-        draw_text_centered(100, 400, "Le fichier temporaire a ete supprime.",
-                           0.44f, COL_GRAY);
-    } else if (s_state.install_success) {
-        C2D_DrawRectSolid(180, 50, 0, 40, 40,
-                          C2D_Color32(0x44,0xFF,0x88,0x33));
-        draw_text_centered(58,  400, "OK", 0.80f, COL_SUCCESS);
-        draw_text_centered(105, 400, "Patch installe avec succes !", 0.55f,
-                           COL_WHITE);
-        draw_separator(125, 400, g_theme.accent);
-        draw_text_centered(135, 400, "Active LayeredFS dans Luma", 0.44f,
-                           COL_GRAY);
-        draw_text_centered(153, 400, "(maintenir SELECT au demarrage)",
-                           0.40f, COL_GRAY);
-    } else {
-        LightLock_Lock(&s_worker.lock);
-        char err_status[128];
-        snprintf(err_status, sizeof(err_status), "%s", s_worker.status);
-        LightLock_Unlock(&s_worker.lock);
-        draw_text_centered(58,  400, "ERREUR", 0.70f, COL_ERROR);
-        draw_separator(85,  400, g_theme.accent);
-        draw_text(20, 95,  err_status, 0.44f, COL_GRAY);
-        draw_text(20, 115, "Voir : sdmc:/3ds/iego_patcher/debug.log", 0.40f, COL_GRAY);
+    worker_join(&s_worker);
+    s_state.install_success = (wstate == WORKER_DONE);
+    s_state.cancelled       = (wstate == WORKER_CANCELLED);
+    s_state.screen          = SCREEN_RESULT;
+
+    aptSetSleepAllowed(true);
+
+    dbg("Installation terminee (state=%d)\n", (int)wstate);
+}
+
+/* ── Inputs ───────────────────────────────────────────────────────────────── */
+
+static bool _input_menu(u32 keys)
+{
+    if (keys & (KEY_UP | KEY_DOWN)) {
+        s_state.selection = !s_state.selection;
+    } else if (keys & KEY_A) {
+        s_state.version_sel = 0;
+        s_state.screen = SCREEN_VERSION;
+    } else if (keys & KEY_X) {
+        if (s_state.has_backup[s_state.selection]) {
+            s_state.screen = SCREEN_RESTORE_CONFIRM;
+        }
+    } else if (keys & KEY_START) {
+        return true;
+    }
+    return false;
+}
+
+static bool _input_version(u32 keys)
+{
+    LightLock_Lock(&s_worker.lock);
+    int  count  = s_worker.versions.count;
+    bool coming = (count > 0 && s_state.version_sel < count)
+        ? s_worker.versions.versions[s_state.version_sel].coming_soon : false;
+    LightLock_Unlock(&s_worker.lock);
+
+    if (count <= 0) {
+        if (keys & KEY_B) s_state.screen = SCREEN_MENU;
+        return false;
     }
 
-    draw_separator(190, 400, g_theme.accent);
-    draw_text_centered(198, 400,
-        s_state.cancelled ? "[A] Menu" : "[A] Menu  [START] Quitter",
-        0.42f, COL_GRAY);
+    if ((keys & KEY_UP) && s_state.version_sel > 0) {
+        s_state.version_sel--;
+    } else if ((keys & KEY_DOWN) && s_state.version_sel < count - 1) {
+        s_state.version_sel++;
+    } else if ((keys & KEY_A) && !coming) {
+        s_state.screen = SCREEN_CONFIRM;
+    } else if (keys & KEY_B) {
+        s_state.screen = SCREEN_MENU;
+    }
+    return false;
+}
+
+static void _input_confirm(u32 keys)
+{
+    if (keys & KEY_A) {
+        if (!_check_disk_space()) {
+            LightLock_Lock(&s_worker.lock);
+            _safe_copy(s_worker.status, sizeof(s_worker.status),
+                       "Espace SD insuffisant (< 1.2 Go)");
+            LightLock_Unlock(&s_worker.lock);
+
+            s_state.install_success = false;
+            s_state.cancelled       = false;
+            s_state.screen          = SCREEN_RESULT;
+            return;
+        }
+
+        WorkerParams params;
+        _build_worker_params(&params);
+
+        aptSetSleepAllowed(false);
+        worker_start_install(&s_worker, &params);
+        s_state.screen    = SCREEN_PROGRESS;
+        s_state.cancelled = false;
+    } else if (keys & KEY_B) {
+        s_state.screen = SCREEN_VERSION;
+    }
+}
+
+static void _input_restore_confirm(u32 keys)
+{
+    if (keys & KEY_A) {
+        bool ok = _restore_backup(s_state.selection);
+        dbg("Restauration: %s\n", ok ? "OK" : "ECHEC");
+
+        s_state.has_backup[s_state.selection] =
+            _check_backup(s_state.selection);
+        s_state.install_success = ok;
+        s_state.cancelled       = false;
+        s_state.screen          = SCREEN_RESULT;
+
+        if (!ok) {
+            LightLock_Lock(&s_worker.lock);
+            _safe_copy(s_worker.status, sizeof(s_worker.status),
+                       "Echec de la restauration de la sauvegarde");
+            LightLock_Unlock(&s_worker.lock);
+        } else {
+            LightLock_Lock(&s_worker.lock);
+            _safe_copy(s_worker.status, sizeof(s_worker.status),
+                       "Sauvegarde restauree avec succes");
+            LightLock_Unlock(&s_worker.lock);
+        }
+    } else if (keys & KEY_B) {
+        s_state.screen = SCREEN_MENU;
+    }
+}
+
+static void _input_progress(u32 keys)
+{
+    if (keys & KEY_B) {
+        dbg("Annulation demandee\n");
+        worker_cancel(&s_worker);
+    }
+}
+
+static bool _input_result(u32 keys)
+{
+    if (keys & KEY_A) {
+        s_state.screen = SCREEN_MENU;
+    } else if (keys & KEY_START) {
+        return true;
+    }
+    return false;
+}
+
+static bool _handle_input(u32 keys)
+{
+    switch (s_state.screen) {
+    case SCREEN_LOADING:         break;
+    case SCREEN_MENU:            return _input_menu(keys);
+    case SCREEN_VERSION:         return _input_version(keys);
+    case SCREEN_CONFIRM:         _input_confirm(keys);         break;
+    case SCREEN_RESTORE_CONFIRM: _input_restore_confirm(keys); break;
+    case SCREEN_PROGRESS:        _input_progress(keys);        break;
+    case SCREEN_RESULT:          return _input_result(keys);
+    }
+    return false;
 }
 
 /* ── Point d'entrée ───────────────────────────────────────────────────────── */
 
+static void _fatal_error(const char *msg)
+{
+    dbg("ERREUR FATALE: %s\n", msg);
+    consoleSelect(&s_top_console);
+    printf("\n[ERREUR FATALE] %s\n", msg);
+    printf("Appuyez sur START pour quitter.\n");
+
+    while (aptMainLoop()) {
+        hidScanInput();
+        if (hidKeysDown() & KEY_START) break;
+        gspWaitForVBlank();
+    }
+}
+
 int main(void)
 {
     gfxInitDefault();
-    gfxSet3D(false);
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE);
-    C2D_Init(C2D_DEFAULT_MAX_OBJECTS);
-    C2D_Prepare();
-
-    s_top = C2D_CreateScreenTarget(GFX_TOP,    GFX_LEFT);
-    s_bot = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
-    consoleInit(GFX_BOTTOM, &s_console_bot);
-
     log_open();
     dbg("=== IEGO Patcher v%s ===\n", VERSION);
 
+    consoleInit(GFX_TOP,    &s_top_console);
+    consoleInit(GFX_BOTTOM, &s_bot_console);
+
     worker_init(&s_worker);
     network_set_logfile(s_logfile);
-    theme_set_bigbang();
-    stars_init();
-    aptSetSleepAllowed(false);
 
     memset(&s_state, 0, sizeof(s_state));
-    s_state.screen    = SCREEN_LOADING;
-    s_state.selection = 0;
-    s_last_tick = svcGetSystemTick();
+    s_state.screen        = SCREEN_LOADING;
+    s_state.selection     = 0;
+    s_state.has_backup[0] = _check_backup(0);
+    s_state.has_backup[1] = _check_backup(1);
+
+    _draw_top_screen();
+    _draw_bottom_screen();
 
     if (!network_init()) {
-        dbg("ERREUR httpcInit\n");
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-        C2D_TargetClear(s_top, BB_BG_TOP);
-        C2D_SceneBegin(s_top);
-        draw_text_centered(100, 400, "ERREUR: Wi-Fi non disponible",
-                           0.55f, COL_ERROR);
-        draw_text_centered(125, 400, "Voir sdmc:/3ds/iego_patcher/debug.log",
-                           0.44f, COL_GRAY);
-        draw_text_centered(150, 400, "[START] Quitter", 0.44f, COL_GRAY);
-        C3D_FrameEnd(0);
+        _fatal_error("Wi-Fi indisponible ou service non charge.");
+    } else {
+        dbg("httpcInit OK\n");
+        worker_start_fetch_versions(&s_worker);
+
+        /* ── Boucle principale ────────────────────────────────────────────── */
         while (aptMainLoop()) {
             hidScanInput();
-            if (hidKeysDown() & KEY_START) break;
+            u32 keys = hidKeysDown();
+            WorkerState wstate = worker_get_state(&s_worker);
+
+            if (s_state.screen == SCREEN_LOADING) {
+                _handle_loading_transition(wstate);
+            }
+            if (s_state.screen == SCREEN_PROGRESS) {
+                _handle_progress_transition(wstate);
+            }
+
+            if (_handle_input(keys)) {
+                break;
+            }
+
+            _draw_top_screen();
+            _draw_bottom_screen();
+
+            gfxFlushBuffers();
+            gfxSwapBuffers();
             gspWaitForVBlank();
         }
-        goto shutdown;
-    }
-    dbg("httpcInit OK\n");
-
-    /* Lance le chargement des versions en arrière-plan */
-    worker_start_fetch_versions(&s_worker);
-
-    /* ── Boucle principale ─────────────────────────────────────────────────── */
-    while (aptMainLoop()) {
-    	hidScanInput();
-        u32 keys      = hidKeysDown();
-
-        float dt = get_dt();
-        stars_update(dt);
-
-        WorkerState wstate = worker_get_state(&s_worker);
-
-        /* ── Transitions automatiques ── */
-
-        /* LOADING → MENU quand le worker a fini de charger les versions */
-        if (s_state.screen == SCREEN_LOADING &&
-            (wstate == WORKER_DONE || wstate == WORKER_ERROR)) {
-            LightLock_Lock(&s_worker.lock);
-            int count = s_worker.versions.count;
-            s_state.update_alert = s_worker.versions.update_available;
-            snprintf(s_state.latest_ver, sizeof(s_state.latest_ver), "%s", s_worker.versions.patcher_latest);
-            LightLock_Unlock(&s_worker.lock);
-            dbg("Versions: %d\n", count);
-            if (s_state.update_alert) dbg("Mise a jour du patcher dispo: %s\n", s_state.latest_ver);
-            worker_join(&s_worker);
-            s_state.screen = SCREEN_MENU;
-        }
-
-        /* PROGRESS → RESULT quand le worker a terminé */
-        if (s_state.screen == SCREEN_PROGRESS) {
-            if (keys & KEY_B) {
-                dbg("Annulation demandee\n");
-                worker_cancel(&s_worker);
-            }
-
-            if (wstate == WORKER_DONE) {
-                worker_join(&s_worker);
-                s_state.install_success = true;
-                s_state.cancelled       = false;
-                s_state.screen = SCREEN_RESULT;
-                dbg("Installation OK\n");
-            } else if (wstate == WORKER_ERROR || wstate == WORKER_CANCELLED) {
-                worker_join(&s_worker);
-                s_state.install_success = false;
-                s_state.cancelled       = (wstate == WORKER_CANCELLED);
-                s_state.screen = SCREEN_RESULT;
-                dbg("Installation %s\n",
-                    wstate == WORKER_CANCELLED ? "annulee" : "erreur");
-            }
-        }
-
-        /* ── Input ── */
-        switch (s_state.screen) {
-
-        case SCREEN_LOADING:
-            break;
-
-        case SCREEN_MENU:
-            if (keys & KEY_A) {
-                if (s_state.selection == 0) theme_set_bigbang();
-                else                         theme_set_supernova();
-                s_state.version_sel = 0;
-                s_state.screen = SCREEN_VERSION;
-            } else if (keys & (KEY_UP|KEY_LEFT)) {
-                s_state.selection = 0; theme_set_bigbang();
-            } else if (keys & (KEY_DOWN|KEY_RIGHT)) {
-                s_state.selection = 1; theme_set_supernova();
-            } else if (keys & KEY_X) {
-                if (_restore_backup(s_state.selection)) {
-                    dbg("Sauvegarde restauree avec succes !\n");
-                } else {
-                    dbg("Echec de la restauration de la sauvegarde\n");
-                }
-            } else if (keys & KEY_START) {
-                goto shutdown;
-            }
-            break;
-
-        case SCREEN_VERSION: {
-            LightLock_Lock(&s_worker.lock);
-            int count = s_worker.versions.count;
-            bool coming = (count > 0 && s_state.version_sel < count)
-                ? s_worker.versions.versions[s_state.version_sel].coming_soon
-                : false;
-            LightLock_Unlock(&s_worker.lock);
-
-            if (count == 0 || wstate == WORKER_ERROR) {
-                if (keys & KEY_B) s_state.screen = SCREEN_MENU;
-            } else {
-                if      (keys & KEY_UP   && s_state.version_sel > 0)
-                    s_state.version_sel--;
-                else if (keys & KEY_DOWN && s_state.version_sel < count-1)
-                    s_state.version_sel++;
-                else if ((keys & KEY_A) && !coming)
-                    s_state.screen = SCREEN_CONFIRM;
-                else if (keys & KEY_B)
-                    s_state.screen = SCREEN_MENU;
-            }
-            break;
-        }
-
-        case SCREEN_CONFIRM: {
-            if (keys & KEY_A) {
-                if (!_check_disk_space()) {
-                    dbg("Espace SD insuffisant (< 1.2 Go)\n");
-                    s_state.install_success = false;
-                    s_state.cancelled = false;
-                    s_state.screen = SCREEN_RESULT;
-                    LightLock_Lock(&s_worker.lock);
-                    snprintf(s_worker.status, sizeof(s_worker.status), "Espace SD insuffisant (< 1.2 Go)");
-                    LightLock_Unlock(&s_worker.lock);
-                    break;
-                }
-
-                WorkerParams params;
-                snprintf(params.temp_zip, sizeof(params.temp_zip), TEMP_ZIP_PATH);
-                snprintf(params.dest,     sizeof(params.dest),     "sdmc:/");
-
-                LightLock_Lock(&s_worker.lock);
-                int count = s_worker.versions.count;
-                params.selection = s_state.selection;
-                if (count > 0 && s_state.version_sel < count) {
-                    PatchVersion *v = &s_worker.versions.versions[s_state.version_sel];
-                    const char *url = (s_state.selection == 0)
-                        ? v->bigbang_url : v->supernova_url;
-                    snprintf(params.url, sizeof(params.url), "%s", url);
-                    snprintf(params.version, sizeof(params.version), "%s", v->version);
-                    dbg("URL: %s  ver: %s\n", params.url, v->version);
-                } else {
-                    snprintf(params.url, sizeof(params.url), "%s",
-                        s_state.selection == 0
-                        ? "http://iegogalaxy.fr/downloads/patch/latest/patch_bigbang_fr.zip"
-                        : "http://iegogalaxy.fr/downloads/patch/latest/patch_supernova_fr.zip");
-                    snprintf(params.version, sizeof(params.version), "latest");
-                }
-                LightLock_Unlock(&s_worker.lock);
-
-                worker_start_install(&s_worker, &params);
-                s_state.screen    = SCREEN_PROGRESS;
-                s_state.cancelled = false;
-
-            } else if (keys & KEY_B) {
-                s_state.screen = SCREEN_VERSION;
-            }
-            break;
-        }
-
-        case SCREEN_PROGRESS:
-            break;
-
-        case SCREEN_RESULT:
-            if (keys & KEY_A)
-                s_state.screen = SCREEN_MENU;
-            else if ((keys & KEY_START) && !s_state.cancelled)
-                goto shutdown;
-            break;
-        }
-
-        /* ── Rendu ─────────────────────────────────────────────────────────── */
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
-
-        C2D_TargetClear(s_top, g_theme.bg_top);
-        C2D_SceneBegin(s_top);
-        stars_draw_top();
-
-        switch (s_state.screen) {
-        case SCREEN_LOADING:  _draw_loading_screen();  break;
-        case SCREEN_MENU:     _draw_menu_screen();     break;
-        case SCREEN_VERSION:  _draw_version_screen();  break;
-        case SCREEN_CONFIRM:  _draw_confirm_screen();  break;
-        case SCREEN_PROGRESS: _draw_progress_screen(); break;
-        case SCREEN_RESULT:   _draw_result_screen();   break;
-        }
-
-        C2D_TargetClear(s_bot, g_theme.bg_bot);
-        C2D_SceneBegin(s_bot);
-        stars_draw_bottom();
-
-        C3D_FrameEnd(0);
-        gspWaitForVBlank();
     }
 
-shutdown:
     dbg("=== Fin ===\n");
     worker_cancel(&s_worker);
     worker_join(&s_worker);
     log_close();
     aptSetSleepAllowed(true);
     network_exit();
-    C2D_Fini();
-    C3D_Fini();
     gfxExit();
     return 0;
 }

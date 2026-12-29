@@ -7,22 +7,21 @@
 #include <3ds.h>
 
 static bool s_httpc_initialized = false;
-static PrintConsole *s_debug_console = NULL;
 static FILE *s_logfile = NULL;
 static volatile bool s_cancel = false;
 
 void network_set_logfile(FILE *f)                 { s_logfile = f; }
-void network_set_debug_console(PrintConsole *con) { s_debug_console = con; }
+void network_set_debug_console(PrintConsole *con) { (void)con; }
 void network_cancel(void)                         { s_cancel = true; }
 
 #define NETLOG(...) do { \
     if (s_logfile) { fprintf(s_logfile, __VA_ARGS__); fflush(s_logfile); } \
-    if (s_debug_console) { consoleSelect(s_debug_console); printf(__VA_ARGS__); } \
 } while(0)
 
 #define HTTPC_TIMEOUT_NS   (10000000000ULL)
-#define DL_CHUNK_SIZE      (0x20000)           /* 128 Ko */
-#define MAX_RETRIES        2000               /* large — une reprise par coupure */
+#define DL_CHUNK_SIZE      (0x20000)
+#define MAX_RETRIES        20
+#define MAX_REDIRECTS      5
 
 /* ── Init / Exit ─────────────────────────────────────────────────────────── */
 
@@ -47,7 +46,6 @@ void network_exit(void)
 }
 
 /* ── Ouvre un contexte httpc ─────────────────────────────────────────────── */
-/* Toutes les buffers sont sur le heap via les paramètres               */
 
 static Result _open_ctx(httpcContext *ctx,
                          const char *url,
@@ -60,26 +58,29 @@ static Result _open_ctx(httpcContext *ctx,
     httpcSetSSLOpt(ctx, SSLCOPT_DisableVerify);
     httpcAddRequestHeaderField(ctx, "User-Agent",
         "IEGO-Patcher/" APP_VERSION " (Nintendo 3DS)");
-    httpcAddRequestHeaderField(ctx, "Connection", "Keep-Alive");
 
-    /* Range header */
-    char *range = (char *)malloc(64);
-    if (!range) { httpcCancelConnection(ctx); httpcCloseContext(ctx); return -1; }
+    char range[64];
     if (range_end > 0)
-        snprintf(range, 64, "bytes=%lu-%lu",
+        snprintf(range, sizeof(range), "bytes=%lu-%lu",
                  (unsigned long)range_start, (unsigned long)range_end);
     else
-        snprintf(range, 64, "bytes=%lu-", (unsigned long)range_start);
+        snprintf(range, sizeof(range), "bytes=%lu-",
+                 (unsigned long)range_start);
     httpcAddRequestHeaderField(ctx, "Range", range);
-    free(range);
 
     ret = httpcBeginRequest(ctx);
-    if (R_FAILED(ret)) { httpcCancelConnection(ctx); httpcCloseContext(ctx); return ret; }
+    if (R_FAILED(ret)) goto fail;
 
-    ret = httpcGetResponseStatusCodeTimeout(ctx, out_status, HTTPC_TIMEOUT_NS);
-    if (R_FAILED(ret)) { httpcCancelConnection(ctx); httpcCloseContext(ctx); return ret; }
+    ret = httpcGetResponseStatusCodeTimeout(ctx, out_status,
+                                             HTTPC_TIMEOUT_NS);
+    if (R_FAILED(ret)) goto fail;
 
     return 0;
+
+fail:
+    httpcCancelConnection(ctx);
+    httpcCloseContext(ctx);
+    return ret;
 }
 
 /* ── API publique ────────────────────────────────────────────────────────── */
@@ -93,9 +94,8 @@ bool network_download_file(const char *url,
     if (!url || !dest_path) return false;
     s_cancel = false;
 
-    /* Tous les buffers alloués sur le heap, pas la stack */
-    u8   *chunk    = (u8 *)malloc(DL_CHUNK_SIZE);
-    char *url_buf  = (char *)malloc(1024);
+    u8   *chunk   = (u8 *)malloc(DL_CHUNK_SIZE);
+    char *url_buf = (char *)malloc(1024);
 
     if (!chunk || !url_buf) {
         NETLOG("[net] malloc initial echoue\n");
@@ -113,9 +113,10 @@ bool network_download_file(const char *url,
 
     if (progress_cb) progress_cb(0, total_size, 0, 0, userdata);
 
-    u32 downloaded    = 0;
-    int retries_total = 0;
-    bool success      = false;
+    u32  downloaded    = 0;
+    int  retries_total = 0;
+    int  redirects     = 0;
+    bool success       = false;
 
     NETLOG("[net] URL: %s\n", url_buf);
 
@@ -132,9 +133,23 @@ bool network_download_file(const char *url,
             continue;
         }
 
+        /* Redirection */
         if (statuscode / 100 == 3) {
-            httpcGetResponseHeader(&ctx, "Location", url_buf, 1024);
-            NETLOG("[net] Redirect -> %s\n", url_buf);
+            if (++redirects > MAX_REDIRECTS) {
+                NETLOG("[net] Trop de redirections\n");
+                httpcCloseContext(&ctx);
+                break;
+            }
+            char location[1024] = {0};
+            Result hret = httpcGetResponseHeader(&ctx, "Location",
+                                                  location, sizeof(location) - 1);
+            if (R_FAILED(hret) || location[0] == '\0') {
+                NETLOG("[net] Redirection sans Location\n");
+                httpcCloseContext(&ctx);
+                break;
+            }
+            NETLOG("[net] Redirect -> %s\n", location);
+            snprintf(url_buf, 1024, "%s", location);
             httpcCloseContext(&ctx);
             continue;
         }
@@ -147,9 +162,10 @@ bool network_download_file(const char *url,
 
         if (total_size == 0) {
             httpcGetDownloadSizeState(&ctx, NULL, &total_size);
-            if (total_size > 0)
+            if (total_size > 0) {
                 NETLOG("[net] Taille: %luMo\n",
-                       (unsigned long)(total_size/(1024*1024)));
+                       (unsigned long)(total_size / (1024 * 1024)));
+            }
         }
 
         u32 prev_pos    = 0;
@@ -162,7 +178,7 @@ bool network_download_file(const char *url,
 
             u32 pos = 0;
             ret = httpcReceiveDataTimeout(&ctx, chunk,
-                                         DL_CHUNK_SIZE, HTTPC_TIMEOUT_NS);
+                                          DL_CHUNK_SIZE, HTTPC_TIMEOUT_NS);
             httpcGetDownloadSizeState(&ctx, &pos, NULL);
 
             u32 readsize = pos - prev_pos;
@@ -183,20 +199,17 @@ bool network_download_file(const char *url,
                     progress_cb(downloaded, total_size,
                                 retries_total, spd, userdata);
             }
-
         } while (ret == (s32)HTTPC_RESULTCODE_DOWNLOADPENDING);
 
-        /* Ferme proprement — sans CancelConnection qui est stubbed */
         httpcCloseContext(&ctx);
 
         if (!write_ok || s_cancel) break;
 
         if (ret == 0) {
-            /* Vérifie qu'on a tout */
             if (total_size > 0 && downloaded < total_size) {
                 NETLOG("[net] Incomplet %luMo/%luMo, reprise\n",
-                       (unsigned long)(downloaded/(1024*1024)),
-                       (unsigned long)(total_size/(1024*1024)));
+                       (unsigned long)(downloaded / (1024 * 1024)),
+                       (unsigned long)(total_size / (1024 * 1024)));
                 retries_total++;
                 svcSleepThread(200000000LL);
                 continue;
@@ -205,9 +218,9 @@ bool network_download_file(const char *url,
             break;
         }
 
-        /* Coupure — reprend depuis downloaded */
         NETLOG("[net] Coupure a %luMo (retry %d)\n",
-               (unsigned long)(downloaded/(1024*1024)), retries_total+1);
+               (unsigned long)(downloaded / (1024 * 1024)),
+               retries_total + 1);
         retries_total++;
         svcSleepThread(200000000LL);
     }
@@ -217,13 +230,14 @@ bool network_download_file(const char *url,
     free(url_buf);
 
     if (!success) {
-        remove(dest_path);
-        NETLOG("[net] Echec a %luMo\n",
-               (unsigned long)(downloaded/(1024*1024)));
+        /* On conserve le fichier partiel : patcher_install ou l'utilisateur
+         * peut décider de le nettoyer. */
+        NETLOG("[net] Echec a %luMo (fichier partiel conserve)\n",
+               (unsigned long)(downloaded / (1024 * 1024)));
         return false;
     }
 
     NETLOG("[net] OK: %luMo, %d reconnexion(s)\n",
-           (unsigned long)(downloaded/(1024*1024)), retries_total);
+           (unsigned long)(downloaded / (1024 * 1024)), retries_total);
     return true;
 }

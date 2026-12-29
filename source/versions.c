@@ -13,7 +13,6 @@ int versions_compare(const char *a, const char *b)
     int a1=0, a2=0, a3=0;
     int b1=0, b2=0, b3=0;
 
-    /* Gère X.Y et X.Y.Z */
     sscanf(a, "%d.%d.%d", &a1, &a2, &a3);
     sscanf(b, "%d.%d.%d", &b1, &b2, &b3);
 
@@ -23,19 +22,18 @@ int versions_compare(const char *a, const char *b)
     return 0;
 }
 
-/* ── Téléchargement du JSON ───────────────────────────────────────────────── */
+/* ── Téléchargement du JSON en mémoire ───────────────────────────────────── */
 
-/*
- * Télécharge une URL entièrement en mémoire.
- * Le buffer retourné est alloué avec malloc — à free() après usage.
- * Retourne NULL en cas d'échec.
- */
+#define DL_CHUNK  0x1000
+#define MAX_SIZE  (8 * 1024 * 1024)   /* sécurité : 8 Mo max pour versions.json */
+
 static char *_download_string(const char *url, u32 *out_size)
 {
     httpcContext ctx;
     u32 status = 0;
-    char *buf = NULL;
-    u32 size = 0;
+    char *buf  = NULL;
+    u32 size   = 0;
+    u32 cap    = 0;
 
     if (R_FAILED(httpcOpenContext(&ctx, HTTPC_METHOD_GET, url, 1)))
         return NULL;
@@ -54,30 +52,39 @@ static char *_download_string(const char *url, u32 *out_size)
         goto fail;
     }
 
-    /* Télécharge par chunks de 4 Ko */
-    buf = (char *)malloc(0x1000);
+    /* Allocation initiale avec marge */
+    cap = DL_CHUNK * 2;
+    buf = (char *)malloc(cap);
     if (!buf) goto fail;
 
     Result ret;
     do {
-        u32 chunk_read = 0;
-        ret = httpcDownloadData(&ctx, (u8 *)(buf + size), 0x1000, &chunk_read);
-        size += chunk_read;
+        /* S'assurer qu'il reste au moins DL_CHUNK + 1 octet libre */
+        if (size + DL_CHUNK + 1 > cap) {
+            if (cap >= MAX_SIZE) {
+                printf("[versions] Fichier trop volumineux\n");
+                free(buf); buf = NULL;
+                goto fail;
+            }
+            u32 new_cap = cap * 2;
+            if (new_cap > MAX_SIZE) new_cap = MAX_SIZE;
 
-        if (ret == (s32)HTTPC_RESULTCODE_DOWNLOADPENDING) {
-            char *tmp = (char *)realloc(buf, size + 0x1000);
+            char *tmp = (char *)realloc(buf, new_cap);
             if (!tmp) { free(buf); buf = NULL; goto fail; }
             buf = tmp;
+            cap = new_cap;
         }
+
+        u32 chunk_read = 0;
+        ret = httpcDownloadData(&ctx, (u8 *)(buf + size),
+                                DL_CHUNK, &chunk_read);
+        size += chunk_read;
+
     } while (ret == (s32)HTTPC_RESULTCODE_DOWNLOADPENDING);
 
     if (R_FAILED(ret)) { free(buf); buf = NULL; goto fail; }
 
-    /* Termine la chaîne */
-    char *tmp = (char *)realloc(buf, size + 1);
-    if (tmp) buf = tmp;
     buf[size] = '\0';
-
     if (out_size) *out_size = size;
 
     httpcCancelConnection(&ctx);
@@ -117,24 +124,22 @@ bool versions_fetch(VersionList *out)
         return false;
     }
 
-    /* patcher_latest */
-    json_t *patcher_latest = json_object_get(root, "patcher_latest");
-    if (json_is_string(patcher_latest))
+    json_t *j;
+
+    j = json_object_get(root, "patcher_latest");
+    if (json_is_string(j))
         snprintf(out->patcher_latest, sizeof(out->patcher_latest),
-                 "%s", json_string_value(patcher_latest));
+                 "%s", json_string_value(j));
 
-    /* patcher_download */
-    json_t *patcher_dl = json_object_get(root, "patcher_download");
-    if (json_is_string(patcher_dl))
+    j = json_object_get(root, "patcher_download");
+    if (json_is_string(j))
         snprintf(out->patcher_download, sizeof(out->patcher_download),
-                 "%s", json_string_value(patcher_dl));
+                 "%s", json_string_value(j));
 
-    /* Vérifie si une mise à jour du patcher est disponible */
     if (out->patcher_latest[0] != '\0')
         out->update_available =
             (versions_compare(out->patcher_latest, APP_TAG) > 0);
 
-    /* Liste des versions du patch */
     json_t *versions_arr = json_object_get(root, "versions");
     if (!json_is_array(versions_arr)) {
         json_decref(root);
@@ -148,8 +153,7 @@ bool versions_fetch(VersionList *out)
         if (!json_is_object(entry)) continue;
 
         PatchVersion *v = &out->versions[out->count];
-
-        json_t *j;
+        memset(v, 0, sizeof(*v));
 
         j = json_object_get(entry, "version");
         if (json_is_string(j))
@@ -173,10 +177,27 @@ bool versions_fetch(VersionList *out)
             snprintf(v->supernova_url, sizeof(v->supernova_url),
                      "%s", json_string_value(j));
 
+        j = json_object_get(entry, "bigbang_sha256");
+        if (json_is_string(j))
+            snprintf(v->bigbang_sha256, sizeof(v->bigbang_sha256),
+                     "%s", json_string_value(j));
+
+        j = json_object_get(entry, "supernova_sha256");
+        if (json_is_string(j))
+            snprintf(v->supernova_sha256, sizeof(v->supernova_sha256),
+                     "%s", json_string_value(j));
+
+        j = json_object_get(entry, "bigbang_size");
+        if (json_is_integer(j))
+            v->bigbang_size = json_integer_value(j);
+
+        j = json_object_get(entry, "supernova_size");
+        if (json_is_integer(j))
+            v->supernova_size = json_integer_value(j);
+
         j = json_object_get(entry, "coming_soon");
         v->coming_soon = json_is_true(j);
 
-        /* N'ajoute que si l'entrée est valide */
         if (v->version[0] != '\0')
             out->count++;
     }

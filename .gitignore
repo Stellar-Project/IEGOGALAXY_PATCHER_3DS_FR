@@ -5,6 +5,7 @@ build/
 *.smdh
 *.cia
 *.map
+*.lst
 
 # Fichiers temporaires
 *.o
