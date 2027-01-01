@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <stdbool.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <errno.h>
@@ -129,15 +131,95 @@ static bool _has_free_space(u64 required_bytes)
     return (free_bytes >= required_bytes);
 }
 
+/* ── Nom de fichier seul, et fichiers que Luma3DS lit dans le dossier du titre ── */
+
+/* Recopie dans dst le dernier composant d'un chemin (« a/b/c.ips » → « c.ips »). */
+static const char *_nom_base(const char *path, char *dst, size_t dst_size)
+{
+    const char *dernier = path;
+    const char *p = path;
+    size_t i = 0;
+
+    if (!path) { if (dst_size) dst[0] = '\0'; return dst; }
+    while (*p) {
+        if (*p == '/') dernier = p + 1;
+        p++;
+    }
+    /* Copie bornée : le composant peut être bien plus long que dst. */
+    while (dernier[i] && i + 1 < dst_size) {
+        dst[i] = dernier[i];
+        i++;
+    }
+    dst[i] = '\0';
+    return dst;
+}
+
+/* Luma3DS n'accepte que ces fichiers-là, en plus du dossier « romfs/ ». */
+static bool _est_fichier_luma(const char *nom)
+{
+    return nom &&
+           (strcasecmp(nom, "code.ips")     == 0 ||
+            strcasecmp(nom, "code.bps")     == 0 ||
+            strcasecmp(nom, "code.bin")     == 0 ||
+            strcasecmp(nom, "exheader.bin") == 0 ||
+            strcasecmp(nom, "locale.txt")   == 0);
+}
+
+/* ── Cherche un segment de dossier dans un chemin, sans tenir compte de la casse ── *//* Renvoie un pointeur sur ce qui suit « segment/ », ou NULL si absent.
+ * La correspondance n'est acceptée qu'en début de chemin ou juste après un
+ * « / », pour ne pas réagir à un nom de fichier qui contiendrait le mot. */
+static const char *_path_after_segment(const char *path, const char *segment)
+{
+    size_t seg_len = strlen(segment);
+    const char *p = path;
+
+    if (!path || !segment) return NULL;
+
+    while (*p) {
+        if ((p == path || p[-1] == '/') &&
+            strncasecmp(p, segment, seg_len) == 0 &&
+            p[seg_len] == '/') {
+            return p + seg_len + 1;
+        }
+        p++;
+    }
+    return NULL;
+}
+
 /* ── API publique ─────────────────────────────────────────────────────────── */
 
+/*
+ * Extrait le ZIP du patch dans deux dossiers distincts :
+ *
+ *   romfs_dir  →  sdmc:/luma/titles/<TID>/romfs/
+ *   exefs_dir  →  sdmc:/luma/titles/<TID>/   (le fichier code.ips y est posé
+ *                 directement, c'est là que Luma3DS le cherche)
+ *
+ * L'archive publiée a cette forme :
+ *
+ *   patch_supernova_fr/luma/titles/000400000010BB00/Romfs/ie6_a.fa
+ *   patch_supernova_fr/luma/titles/000400000010BB00/Romfs/ie6_b.fa
+ *   patch_supernova_fr/luma/titles/000400000010BB00/Romfs/gds_pack.pck
+ *   patch_supernova_fr/luma/titles/000400000010BB00/code.ips
+ *   patch_supernova_fr/Veuillez me lire svp.txt
+ *
+ * On ne se fie donc PAS au début du chemin : on cherche le segment « Romfs/ »
+ * ou « Exefs/ » où qu'il soit, et on écrit ce qui suit dans le dossier voulu.
+ * Les autres entrées (le fichier « Veuillez me lire svp.txt », les dossiers de
+ * titre…) sont ignorées.
+ *
+ * L'ancienne version ne cherchait « romfs/ » qu'en TÊTE de chemin : elle ne
+ * trouvait rien, et écrivait l'arborescence complète du ZIP à l'intérieur du
+ * dossier romfs — le patch ne s'appliquait donc pas.
+ */
 bool patcher_extract_zip(const char *zip_path,
-                         const char *dest_dir,
+                         const char *romfs_dir,
+                         const char *exefs_dir,
                          PatchStatusCb   status_cb,
                          PatchProgressCb progress_cb,
                          void *userdata)
 {
-    if (!zip_path || !dest_dir) return false;
+    if (!zip_path || !romfs_dir) return false;
 
     if (status_cb) status_cb("Ouverture du ZIP...", userdata);
 
@@ -198,28 +280,46 @@ bool patcher_extract_zip(const char *zip_path,
             strncmp(filename, zip_prefix, prefix_len) == 0)
             rel = filename + prefix_len;
 
-        /* Strip "romfs/" */
-        if (strncmp(rel, "romfs/", 6) == 0) {
-            rel += 6;
-        } else if (strcmp(rel, "romfs") == 0) {
+        /* Classe l'entrée : d'après le segment « Romfs/ » ou « Exefs/ » qu'elle
+         * contient, où qu'il soit dans le chemin — sinon d'après son nom, pour
+         * les fichiers que Luma3DS pose directement dans le dossier du titre
+         * (code.ips, code.bin, exheader.bin, locale.txt). */
+        const char *romfs_rel = _path_after_segment(rel, "Romfs");
+        const char *exefs_rel = _path_after_segment(rel, "Exefs");
+        const char *out_rel   = NULL;
+        const char *dest_dir  = NULL;
+        char nom_seul[64];
+
+        if (romfs_rel) {
+            out_rel  = romfs_rel;
+            dest_dir = romfs_dir;
+        } else if (exefs_rel && exefs_dir) {
+            out_rel  = exefs_rel;
+            dest_dir = exefs_dir;
+        } else if (exefs_dir && _est_fichier_luma(_nom_base(rel, nom_seul, sizeof(nom_seul)))) {
+            out_rel  = nom_seul;
+            dest_dir = exefs_dir;
+        } else {
+            /* Ni Romfs ni Exefs ni fichier Luma : lisez-moi, dossiers de
+             * titre… on ignore. */
             if (unzGoToNextFile(zf) != UNZ_OK) break;
             continue;
         }
 
-        if (rel[0] == '\0') {
+        if (out_rel[0] == '\0') {
             if (unzGoToNextFile(zf) != UNZ_OK) break;
             continue;
         }
 
-        if (!_is_safe_path(rel)) {
-            printf("[patcher] Chemin refuse (securite): %s\n", rel);
+        if (!_is_safe_path(out_rel)) {
+            printf("[patcher] Chemin refuse (securite): %s\n", out_rel);
             if (unzGoToNextFile(zf) != UNZ_OK) break;
             continue;
         }
 
         char out_path[640];
-        snprintf(out_path, sizeof(out_path), "%s%s", dest_dir, rel);
-        bool is_dir = (rel[strlen(rel) - 1] == '/');
+        snprintf(out_path, sizeof(out_path), "%s%s", dest_dir, out_rel);
+        bool is_dir = (out_rel[strlen(out_rel) - 1] == '/');
 
         if (is_dir) {
             _mkdir_recursive(out_path);
@@ -316,11 +416,16 @@ bool patcher_install(const char *url,
     char romfs_tmp[256];
     char romfs_bak[256];
     char romfs_old[256];
+    char exefs_dir[256];
 
     snprintf(romfs_path, sizeof(romfs_path), "sdmc:/luma/titles/%s/romfs",     tid);
     snprintf(romfs_tmp,  sizeof(romfs_tmp),  "sdmc:/luma/titles/%s/romfs.tmp", tid);
     snprintf(romfs_bak,  sizeof(romfs_bak),  "sdmc:/luma/titles/%s/romfs.bak", tid);
     snprintf(romfs_old,  sizeof(romfs_old),  "sdmc:/luma/titles/%s/romfs.old", tid);
+
+    /* Luma3DS applique « /luma/titles/<TID>/code.ips » : le fichier se pose
+     * directement dans le dossier du titre, à côté de « romfs ». */
+    snprintf(exefs_dir, sizeof(exefs_dir), "sdmc:/luma/titles/%s/", tid);
 
     /* Nettoie romfs.tmp existant */
     struct stat st_tmp;
@@ -346,7 +451,7 @@ bool patcher_install(const char *url,
     /* Extrait dans romfs.tmp */
     if (status_cb) status_cb("Extraction...", userdata);
 
-    if (!patcher_extract_zip(temp_zip, romfs_tmp,
+    if (!patcher_extract_zip(temp_zip, romfs_tmp, exefs_dir,
                              status_cb, progress_cb, userdata)) {
         printf("[patcher] Echec extraction\n");
         _rmdir_recursive(romfs_tmp);

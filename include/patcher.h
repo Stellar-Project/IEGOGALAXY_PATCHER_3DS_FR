@@ -13,8 +13,14 @@ typedef void (*PatchStatusCb)(const char *message, void *userdata);
 typedef void (*PatchProgressCb)(double value, int retries,
                                 u32 speed_kbs, void *userdata);
 
+/*
+ * Extrait le ZIP du patch : le contenu de « Romfs/ » va dans romfs_dir, celui
+ * de « Exefs/ » (le fichier code.ips) va dans exefs_dir. Les entrées qui
+ * n'appartiennent ni à l'un ni à l'autre sont ignorées.
+ */
 bool patcher_extract_zip(const char *zip_path,
-                         const char *dest_dir,
+                         const char *romfs_dir,
+                         const char *exefs_dir,
                          PatchStatusCb   status_cb,
                          PatchProgressCb progress_cb,
                          void *userdata);

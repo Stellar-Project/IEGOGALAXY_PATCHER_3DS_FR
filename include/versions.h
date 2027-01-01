@@ -10,9 +10,13 @@
 #endif
 
 typedef struct {
+    /* Tampons volontairement larges : les valeurs publiées dans versions.json
+     * sont recopiées par snprintf, donc jamais débordées, mais un champ trop
+     * petit les tronque à l'affichage. « 1er janvier 2027 » tenait tout juste
+     * dans 16 octets, et une note de version un peu longue débordait de 128. */
     char version[32];
-    char date[16];
-    char notes[128];
+    char date[64];
+    char notes[512];
     char bigbang_url[512];
     char supernova_url[512];
     char bigbang_sha256[65];
